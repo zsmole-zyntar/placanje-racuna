@@ -1,0 +1,459 @@
+<!--
+GitHub Pages-ready single file.
+Save as: index.html
+Enable GitHub Pages (Settings -> Pages -> Deploy from branch -> / (root) -> main)
+
+What it does:
+- Upload bank XML
+- Extract IBAN + poziv na broj (best-effort by tag keywords + regex fallback)
+- Build HRVHUB30 payload
+- Generate PDF417 barcode PNG
+- Also tries to generate a PDF with the barcode (pure Python via fpdf2). If PDF fails, you still get PNG.
+
+Works fully client-side via Pyodide. No backend.
+-->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>HRVHUB30 PDF417 Generator (from XML)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 24px; max-width: 980px; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 16px; flex: 1; min-width: 320px; }
+    label { display:block; font-size: 12px; margin-top: 10px; color: #333; }
+    input, textarea, select, button { width: 100%; box-sizing: border-box; padding: 10px; margin-top: 6px; border-radius: 8px; border: 1px solid #ccc; }
+    button { cursor: pointer; font-weight: 600; }
+    pre { background: #f6f6f6; padding: 12px; border-radius: 8px; overflow:auto; }
+    .muted { color: #666; font-size: 12px; }
+    .ok { color: #0a7; font-weight: 600; }
+    .err { color: #c00; font-weight: 600; white-space: pre-wrap; }
+    img { max-width: 100%; height: auto; border: 1px solid #eee; border-radius: 8px; }
+    .small { font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h2>HRVHUB30 PDF417 generator (from bank XML)</h2>
+  <p class="muted">Runs in your browser (Pyodide). XML never leaves your device.</p>
+
+  <div class="row">
+    <div class="card">
+      <h3>1) Upload XML</h3>
+      <input id="xmlFile" type="file" accept=".xml,text/xml,application/xml" />
+
+      <label>Amount (EUR)</label>
+      <input id="amount" type="text" placeholder="12.34" value="12.34" />
+
+      <label>Currency</label>
+      <select id="currency">
+        <option value="EUR" selected>EUR</option>
+        <option value="HRK">HRK</option>
+      </select>
+
+      <label>Model (poziv na broj)</label>
+      <input id="model" type="text" placeholder="HR00" value="HR00" />
+
+      <label>Purpose code (4 letters)</label>
+      <input id="purpose" type="text" placeholder="OTHR" value="OTHR" />
+
+      <label>Description / Opis plaćanja</label>
+      <input id="desc" type="text" placeholder="Payment" value="Payment" />
+
+      <button id="btn" disabled>Loading Pyodide...</button>
+
+      <p id="status" class="muted small"></p>
+      <p id="error" class="err"></p>
+    </div>
+
+    <div class="card">
+      <h3>2) Extracted fields</h3>
+      <label>IBAN</label>
+      <input id="iban" type="text" placeholder="HR..." />
+
+      <label>Poziv na broj</label>
+      <input id="poziv" type="text" placeholder="97-12345" />
+
+      <label>HRVHUB30 payload</label>
+      <textarea id="payload" rows="10" placeholder="Payload will appear here"></textarea>
+
+      <p class="muted small">
+        You can override IBAN / poziv above if XML extraction misses it.
+      </p>
+    </div>
+
+    <div class="card">
+      <h3>3) Output</h3>
+      <div id="outLinks"></div>
+      <div style="margin-top:12px;">
+        <img id="barcodeImg" alt="PDF417 barcode preview" />
+      </div>
+    </div>
+  </div>
+
+  <h3>Debug</h3>
+  <pre id="log"></pre>
+
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.25.1/full/pyodide.js"></script>
+  <script>
+    const logEl = document.getElementById("log");
+    const statusEl = document.getElementById("status");
+    const errEl = document.getElementById("error");
+    const btn = document.getElementById("btn");
+    const outLinks = document.getElementById("outLinks");
+    const barcodeImg = document.getElementById("barcodeImg");
+
+    const xmlFileEl = document.getElementById("xmlFile");
+    const amountEl = document.getElementById("amount");
+    const currencyEl = document.getElementById("currency");
+    const modelEl = document.getElementById("model");
+    const purposeEl = document.getElementById("purpose");
+    const descEl = document.getElementById("desc");
+
+    const ibanEl = document.getElementById("iban");
+    const pozivEl = document.getElementById("poziv");
+    const payloadEl = document.getElementById("payload");
+
+    function log(msg) {
+      logEl.textContent += msg + "\n";
+    }
+    function setStatus(msg) { statusEl.textContent = msg; }
+    function setError(msg) { errEl.textContent = msg || ""; }
+
+    function downloadLink(filename, bytes, mime) {
+      const blob = new Blob([bytes], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.textContent = `Download ${filename}`;
+      a.style.display = "block";
+      a.style.marginTop = "8px";
+      return a;
+    }
+
+    let pyodide = null;
+
+    const PY_CODE = `
+import re
+import base64
+from io import BytesIO
+from decimal import Decimal, ROUND_HALF_UP
+import xml.etree.ElementTree as ET
+
+def _all_text_nodes(root):
+    for el in root.iter():
+        if el.text and el.text.strip():
+            tag = el.tag
+            if "}" in tag:
+                tag = tag.split("}", 1)[1]
+            yield (tag, el.text.strip())
+
+def _find_first_by_tag_keywords(root, keywords):
+    kw = [k.lower() for k in keywords]
+    for tag, text in _all_text_nodes(root):
+        tl = tag.lower()
+        if any(k in tl for k in kw):
+            return text
+    return None
+
+def _find_first_matching_text(root, pattern):
+    for _, text in _all_text_nodes(root):
+        if pattern.search(text):
+            return text
+    return None
+
+def _normalize_iban(s):
+    if not s:
+        return s
+    return re.sub(r"\\s+", "", s).upper()
+
+def _normalize_reference(s):
+    if not s:
+        return s
+    s = s.strip()
+    s = re.sub(r"\\s+", "", s)
+    return s
+
+def _parse_amount_any(s):
+    if s is None:
+        return None
+    t = s.strip()
+    t = re.sub(r"[^\\d,\\.\\-]", "", t)
+    if "," in t and "." in t:
+        if t.rfind(",") > t.rfind("."):
+            t = t.replace(".", "")
+            t = t.replace(",", ".")
+        else:
+            t = t.replace(",", "")
+    elif "," in t and "." not in t:
+        t = t.replace(",", ".")
+    d = Decimal(t).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return d
+
+def extract_fields_from_xml_text(xml_text: str):
+    root = ET.fromstring(xml_text)
+
+    iban = _find_first_by_tag_keywords(root, ["iban", "racun", "account", "acct"])
+    poziv = _find_first_by_tag_keywords(root, ["poziv", "referenc", "reference", "ref", "pnbo", "pnb"])
+
+    if not iban:
+        iban = _find_first_matching_text(root, re.compile(r"\\b[A-Z]{2}\\d{2}[A-Z0-9]{11,30}\\b"))
+    if not poziv:
+        poziv = _find_first_matching_text(root, re.compile(r"\\b\\d{2,}([-/]\\d+)*\\b"))
+
+    return {
+        "recipient_iban": _normalize_iban(iban) if iban else "",
+        "poziv_na_broj": _normalize_reference(poziv) if poziv else "",
+    }
+
+def hub3_amount_15(amount: Decimal) -> str:
+    cents = (amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    s = str(int(cents))
+    if len(s) > 15:
+        raise ValueError("Amount too large for HUB3 field.")
+    return s.zfill(15)
+
+def safe_line(s: str, max_len: int = 35) -> str:
+    if not s:
+        return ""
+    t = " ".join(str(s).strip().split())
+    return t[:max_len]
+
+def build_hrvhubb30_payload(
+    currency: str,
+    amount: Decimal,
+    recipient_iban: str,
+    purpose_code: str = "OTHR",
+    description: str = "",
+    model: str = "HR00",
+    reference: str = "",
+    payer_name: str = "",
+    payer_addr: str = "",
+    payer_city: str = "",
+    recipient_name: str = "",
+    recipient_addr: str = "",
+    recipient_city: str = "",
+) -> str:
+    if not recipient_iban:
+        raise ValueError("Missing recipient IBAN.")
+    if not reference:
+        raise ValueError("Missing poziv na broj (reference).")
+
+    currency = (currency or "EUR").strip().upper()[:3]
+    purpose_code = (purpose_code or "OTHR").strip().upper()[:4]
+    model = (model or "HR00").strip().upper().replace(" ", "")[:4]
+
+    payload_lines = [
+        "HRVHUB30",
+        currency,
+        hub3_amount_15(amount),
+        safe_line(payer_name),
+        safe_line(payer_addr),
+        safe_line(payer_city),
+        safe_line(recipient_name),
+        safe_line(recipient_addr),
+        safe_line(recipient_city),
+        _normalize_iban(recipient_iban),
+        purpose_code,
+        safe_line(description, max_len=140),
+        f"{model}{_normalize_reference(reference)}",
+    ]
+    return "\\n".join(payload_lines)
+
+def generate_pdf417_png_bytes(payload: str) -> bytes:
+    from pdf417gen import encode, render_image
+    codes = encode(payload, columns=6, security_level=5)
+    img = render_image(codes, scale=3, ratio=3, padding=10)
+    bio = BytesIO()
+    img.save(bio, format="PNG")
+    return bio.getvalue()
+
+def generate_pdf_bytes_with_barcode(png_bytes: bytes, title: str = "PDF417 (HRVHUB30)"):
+    # Pure-Python PDF via fpdf2
+    from fpdf import FPDF
+    pdf = FPDF(unit="mm", format="A4")
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=14)
+    pdf.cell(0, 10, txt=title, ln=1)
+
+    # fpdf2 can embed image from bytes with stream param (newer versions)
+    # Provide a name with extension so it detects format.
+    pdf.image(name="barcode.png", stream=BytesIO(png_bytes), x=10, y=25, w=190)
+    out = pdf.output(dest="S").encode("latin1")
+    return out
+
+def run_all(xml_text: str, amount_str: str, currency: str, model: str, purpose: str, desc: str, iban_override: str, poziv_override: str):
+    fields = extract_fields_from_xml_text(xml_text)
+
+    iban = (iban_override or fields.get("recipient_iban") or "").strip()
+    poziv = (poziv_override or fields.get("poziv_na_broj") or "").strip()
+
+    amount = _parse_amount_any(amount_str)
+
+    payload = build_hrvhubb30_payload(
+        currency=currency,
+        amount=amount,
+        recipient_iban=iban,
+        purpose_code=purpose,
+        description=desc,
+        model=model,
+        reference=poziv,
+    )
+
+    png_bytes = generate_pdf417_png_bytes(payload)
+
+    pdf_bytes = b""
+    pdf_error = ""
+    try:
+        pdf_bytes = generate_pdf_bytes_with_barcode(png_bytes)
+    except Exception as e:
+        pdf_error = str(e)
+
+    return {
+        "iban": iban,
+        "poziv": poziv,
+        "payload": payload,
+        "png_b64": base64.b64encode(png_bytes).decode("ascii"),
+        "pdf_b64": base64.b64encode(pdf_bytes).decode("ascii") if pdf_bytes else "",
+        "pdf_error": pdf_error,
+    }
+`;
+
+    async function init() {
+      setStatus("Loading Pyodide...");
+      pyodide = await loadPyodide();
+      setStatus("Loading Python packages (first time can be slow)...");
+      log("Pyodide loaded.");
+
+      await pyodide.loadPackage("micropip");
+      const micropip = pyodide.pyimport("micropip");
+
+      // Pure-python wheels expected
+      await micropip.install("pdf417gen");
+      await micropip.install("pillow");
+      await micropip.install("fpdf2");
+
+      log("Installed: pdf417gen, pillow, fpdf2");
+      await pyodide.runPythonAsync(PY_CODE);
+      btn.disabled = false;
+      btn.textContent = "Generate PDF417";
+      setStatus("Ready.");
+    }
+
+    init().catch(e => {
+      setError(String(e));
+      setStatus("Failed to init.");
+      btn.disabled = true;
+      btn.textContent = "Init failed";
+    });
+
+    async function readFileAsText(file) {
+      return new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+        r.readAsText(file);
+      });
+    }
+
+    btn.addEventListener("click", async () => {
+      try {
+        setError("");
+        outLinks.innerHTML = "";
+        barcodeImg.src = "";
+        payloadEl.value = "";
+
+        const file = xmlFileEl.files && xmlFileEl.files[0];
+        if (!file) {
+          throw new Error("Select an XML file first.");
+        }
+
+        btn.disabled = true;
+        btn.textContent = "Generating...";
+        setStatus("Reading XML...");
+
+        const xmlText = await readFileAsText(file);
+
+        setStatus("Running Python...");
+        pyodide.globals.set("xml_text_in", xmlText);
+
+        const amountStr = amountEl.value || "0";
+        const currency = currencyEl.value || "EUR";
+        const model = modelEl.value || "HR00";
+        const purpose = purposeEl.value || "OTHR";
+        const desc = descEl.value || "";
+
+        const ibanOverride = ibanEl.value || "";
+        const pozivOverride = pozivEl.value || "";
+
+        pyodide.globals.set("amount_str_in", amountStr);
+        pyodide.globals.set("currency_in", currency);
+        pyodide.globals.set("model_in", model);
+        pyodide.globals.set("purpose_in", purpose);
+        pyodide.globals.set("desc_in", desc);
+        pyodide.globals.set("iban_override_in", ibanOverride);
+        pyodide.globals.set("poziv_override_in", pozivOverride);
+
+        const result = await pyodide.runPythonAsync(`
+res = run_all(
+  xml_text_in,
+  amount_str_in,
+  currency_in,
+  model_in,
+  purpose_in,
+  desc_in,
+  iban_override_in,
+  poziv_override_in
+)
+res
+        `);
+
+        // result is a PyProxy map
+        const iban = result.get("iban");
+        const poziv = result.get("poziv");
+        const payload = result.get("payload");
+        const pngB64 = result.get("png_b64");
+        const pdfB64 = result.get("pdf_b64");
+        const pdfErr = result.get("pdf_error");
+
+        ibanEl.value = iban;
+        pozivEl.value = poziv;
+        payloadEl.value = payload;
+
+        // PNG preview + download
+        const pngBytes = Uint8Array.from(atob(pngB64), c => c.charCodeAt(0));
+        barcodeImg.src = URL.createObjectURL(new Blob([pngBytes], {type: "image/png"}));
+        outLinks.appendChild(downloadLink("pdf417.png", pngBytes, "image/png"));
+
+        // PDF download if available
+        if (pdfB64 && pdfB64.length > 0) {
+          const pdfBytes = Uint8Array.from(atob(pdfB64), c => c.charCodeAt(0));
+          outLinks.appendChild(downloadLink("pdf417.pdf", pdfBytes, "application/pdf"));
+          if (pdfErr) {
+            const p = document.createElement("div");
+            p.className = "muted small";
+            p.textContent = "PDF generated, but warning: " + pdfErr;
+            outLinks.appendChild(p);
+          }
+        } else {
+          const p = document.createElement("div");
+          p.className = "muted small";
+          p.textContent = "PDF not generated. PNG is OK. Reason: " + (pdfErr || "unknown");
+          outLinks.appendChild(p);
+        }
+
+        result.destroy?.();
+
+        setStatus("Done.");
+      } catch (e) {
+        setError(String(e));
+        setStatus("Error.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Generate PDF417";
+      }
+    });
+  </script>
+</body>
+</html>
